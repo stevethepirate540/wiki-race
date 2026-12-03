@@ -90,6 +90,13 @@
       <button id="joinBtn" style="flex:0 0 auto">Join</button>
     </div>
     <div class="err" id="lobbyErr"></div>
+    <div class="or">— or race a stranger —</div>
+    <div class="row">
+      <button class="primary" id="quickBtn">Quick match</button>
+      <button id="cancelQueueBtn" style="display:none">Cancel</button>
+    </div>
+    <p class="hint" id="queueStatus" style="display:none"></p>
+    <div id="accountBox" style="margin-top:14px"></div>
     <p class="hint" id="transportHint">Demo transport: rooms work across tabs/windows of <b>this browser</b>. For racing friends on other computers, add free Supabase keys in the page config and it becomes internet multiplayer.</p>
   </section>
 
@@ -129,6 +136,12 @@
       <div style="padding:0 12px 12px"><button id="endRaceBtn" style="display:none;width:100%">End race &amp; show results</button></div>
     </div>
   </section>
+  <section id="leaderboardCard" class="card" style="display:none">
+    <h2>World rankings</h2>
+    <p class="hint" style="margin-top:0">Elo from rated quick matches. Everyone starts at 1200.</p>
+    <div id="leaderboardBody">Loading...</div>
+    <div class="row" style="margin-top:10px"><button id="lbRefreshBtn">Refresh</button></div>
+  </section>
 </main>
 
 <div id="countdown"><div class="big" id="countNum">3</div></div>
@@ -137,8 +150,10 @@
   <div class="sheet">
     <h2 id="resultsTitle">Results</h2>
     <div id="resultsBody"></div>
+    <p class="hint" id="eloLine" style="display:none"></p>
     <div class="row" style="margin-top:16px">
       <button id="againBtn" class="primary">Back to room setup</button>
+      <button id="newOpponentBtn" style="display:none">Find new opponent</button>
     </div>
   </div>
 </div>
@@ -245,7 +260,11 @@ function suggest(input, datalist){
 /* ================= STATE ================= */
 var me = {id: "p" + Math.random().toString(36).slice(2, 9), name: ""};
 var roomCode = "", isHost = false, rt = null;
-var players = {};           /* id -> {id,name,current,clicks,trail[],status,finishMs} */
+var players = {};           /* id -> {id,name,acct,rating,current,clicks,trail[],status,finishMs} */
+function mkPlayer(p){ return {id: p.id, name: p.name, acct: p.acct || null, rating: (p.rating == null ? null : p.rating), current: "-", clicks: 0, trail: [], status: "lobby", finishMs: null}; }
+var account = null;         /* {id, name, rating, wins, games} when signed in */
+var quickMatch = null;      /* {role: "host"|"guest"} while a quick-match room is live */
+var eloRecordedFor = "";    /* race.startAt key already sent to record_match */
 var race = {active: false, start: "", target: "", startAt: 0, finishedCount: 0};
 var myTrail = [], myClicks = 0, myCurrent = "", myHistory = [], myFinished = false;
 var articleCache = {};
@@ -259,18 +278,18 @@ function makeLocalRT(code, onMsg, onRoster){
     var m = ev.data || {};
     if(m.from === me.id) return;
     if(m.kind === "join"){
-      peers[m.from] = {id: m.from, name: m.name};
-      bc.postMessage({kind: "present", from: me.id, name: me.name});
+      peers[m.from] = {id: m.from, name: m.name, acct: m.acct || null, rating: (m.rating == null ? null : m.rating)};
+      bc.postMessage({kind: "present", from: me.id, name: me.name, acct: account ? account.id : null, rating: account ? account.rating : null});
       roster();
     } else if(m.kind === "present"){
-      peers[m.from] = {id: m.from, name: m.name}; roster();
+      peers[m.from] = {id: m.from, name: m.name, acct: m.acct || null, rating: (m.rating == null ? null : m.rating)}; roster();
     } else if(m.kind === "leave"){
       delete peers[m.from]; roster();
     } else { onMsg(m); }
   };
   return {
     mode: "same-browser demo",
-    join: function(){ bc.postMessage({kind: "join", from: me.id, name: me.name}); },
+    join: function(){ bc.postMessage({kind: "join", from: me.id, name: me.name, acct: account ? account.id : null, rating: account ? account.rating : null}); },
     send: function(type, payload){ bc.postMessage({kind: "msg", type: type, from: me.id, name: me.name, payload: payload}); },
     leave: function(){ try{ bc.postMessage({kind: "leave", from: me.id}); bc.close(); }catch(e){} }
   };
@@ -281,14 +300,14 @@ function makeSupabaseRT(code, onMsg, onRoster){
   channel.on("broadcast", {event: "msg"}, function(m){ onMsg(m.payload); });
   channel.on("presence", {event: "sync"}, function(){
     var st = channel.presenceState(), list = [];
-    Object.keys(st).forEach(function(k){ (st[k] || []).forEach(function(p){ list.push({id: p.id, name: p.name}); }); });
+    Object.keys(st).forEach(function(k){ (st[k] || []).forEach(function(p){ list.push({id: p.id, name: p.name, acct: p.acct || null, rating: (p.rating == null ? null : p.rating)}); }); });
     onRoster(list);
   });
   return {
     mode: "internet (Supabase)",
     join: function(){
       channel.subscribe(function(status){
-        if(status === "SUBSCRIBED"){ channel.track({id: me.id, name: me.name}); }
+        if(status === "SUBSCRIBED"){ channel.track({id: me.id, name: me.name, acct: account ? account.id : null, rating: account ? account.rating : null}); }
       });
     },
     send: function(type, payload){ channel.send({type: "broadcast", event: "msg", payload: {type: type, from: me.id, name: me.name, payload: payload}}); },
@@ -306,7 +325,7 @@ function enterRoom(code, host){
   roomCode = code; isHost = host;
   me.name = ($("nameInput").value.trim() || "Racer");
   players = {}; race.active = false;
-  players[me.id] = {id: me.id, name: me.name, current: "-", clicks: 0, trail: [], status: "lobby", finishMs: null};
+  players[me.id] = mkPlayer({id: me.id, name: me.name, acct: account ? account.id : null, rating: account ? account.rating : null});
   var useSupabase = !!(WR_CONFIG.supabaseUrl && WR_CONFIG.supabaseAnonKey && window.supabase);
   rt = useSupabase ? makeSupabaseRT(code, onNetMsg, onRoster) : makeLocalRT(code, onNetMsg, onRoster);
   $("modeBadge").innerHTML = "transport: <b>" + esc(rt.mode) + "</b>";
@@ -322,20 +341,23 @@ function enterRoom(code, host){
   $("endRaceBtn").style.display = host ? "" : "none";
   rt.join();
   renderRoster();
+  if(quickMatch && !isHost) $("guestHint").textContent = "Quick match! The route is picked at random — the race starts automatically.";
+  if(quickMatch && isHost) $("setupStatus").textContent = "Matched! Waiting for your opponent to arrive...";
 }
 function onRoster(list){
   list.forEach(function(p){
-    if(!players[p.id]) players[p.id] = {id: p.id, name: p.name, current: "-", clicks: 0, trail: [], status: "lobby", finishMs: null};
-    else players[p.id].name = p.name;
+    if(!players[p.id]) players[p.id] = mkPlayer(p);
+    else { players[p.id].name = p.name; if(p.acct) players[p.id].acct = p.acct; if(p.rating != null) players[p.id].rating = p.rating; }
   });
   /* ask everyone to (re)share state so late joiners catch up */
   if(rt) rt.send("sync-request", {});
   renderRoster(); renderPlayers();
+  maybeAutoStartQuick();
 }
 function onNetMsg(m){
   if(!m || m.from === me.id) return;
   var p = m.payload || {};
-  if(!players[m.from]) players[m.from] = {id: m.from, name: m.name || "Racer", current: "-", clicks: 0, trail: [], status: "lobby", finishMs: null};
+  if(!players[m.from]) players[m.from] = mkPlayer({id: m.from, name: m.name || "Racer"});
   if(m.type === "sync-request"){ broadcastMyState(); }
   else if(m.type === "config"){
     $("startInput").value = p.start || ""; $("targetInput").value = p.target || "";
@@ -503,6 +525,8 @@ function showResults(){
     return '<div class="result-row"><b>' + head + '</b><div class="trail">' + trail + "</div></div>";
   }).join("");
   $("results").style.display = "block";
+  $("newOpponentBtn").style.display = quickMatch ? "" : "none";
+  maybeRecordElo();
 }
 function backToSetup(){
   race.active = false; myFinished = false; myTrail = []; myClicks = 0; myCurrent = "";
@@ -513,14 +537,269 @@ function backToSetup(){
   broadcastMyState(); renderRoster(); renderPlayers();
 }
 
+
+/* ================= ACCOUNTS + ELO (Supabase) ================= */
+function sbClient(){
+  if(!window.supabase || !WR_CONFIG.supabaseUrl || !WR_CONFIG.supabaseAnonKey) return null;
+  if(!window._sbClient) window._sbClient = window.supabase.createClient(WR_CONFIG.supabaseUrl, WR_CONFIG.supabaseAnonKey);
+  return window._sbClient;
+}
+function displayName(){
+  var n = $("nameInput").value.trim();
+  if(n) return n;
+  if(account && account.name) return account.name;
+  return "";
+}
+function renderAccount(){
+  var box = $("accountBox"), sb = sbClient();
+  if(!sb){
+    box.innerHTML = '<p class="hint">Accounts and Elo need the internet transport.</p>';
+    return;
+  }
+  if(account){
+    box.innerHTML = '<p class="hint" style="margin:0">Signed in as <b>' + esc(account.name) + '</b> · Elo <b>' +
+      account.rating + '</b> · ' + account.wins + 'W / ' + Math.max(0, account.games - account.wins) + 'L ' +
+      '<button id="signOutBtn" style="margin-left:8px">Sign out</button></p>';
+    $("signOutBtn").addEventListener("click", function(){ sb.auth.signOut(); });
+    if(!$("nameInput").value) $("nameInput").value = account.name;
+  } else {
+    box.innerHTML = '<div class="row"><input type="email" id="emailInput" placeholder="Email for sign-in link" style="flex:1">' +
+      '<button id="signInBtn" style="flex:0 0 auto">Email me a sign-in link</button></div>' +
+      '<p class="hint" id="authStatus" style="margin:6px 0 0">Sign in to earn Elo in quick matches and appear in the world rankings.</p>';
+    $("signInBtn").addEventListener("click", function(){
+      var email = $("emailInput").value.trim();
+      if(!email){ $("authStatus").textContent = "Enter your email first."; return; }
+      sb.auth.signInWithOtp({email: email, options: {emailRedirectTo: window.location.origin + window.location.pathname}})
+        .then(function(r){
+          $("authStatus").textContent = r.error ? ("Sign-in failed: " + r.error.message) : "Check your email — tap the link and you'll come back signed in.";
+        });
+    });
+  }
+}
+function ensureProfile(user){
+  var sb = sbClient();
+  return sb.from("profiles").select("*").eq("id", user.id).maybeSingle().then(function(r){
+    if(r.data) return r.data;
+    var name = displayName() || (user.email || "Racer").split("@")[0];
+    return sb.from("profiles").insert({id: user.id, display_name: name}).select().maybeSingle().then(function(r2){ return r2.data; });
+  });
+}
+function setAccount(user){
+  if(!user){ account = null; renderAccount(); return; }
+  ensureProfile(user).then(function(p){
+    if(p) account = {id: p.id, name: p.display_name, rating: p.rating, wins: p.wins, games: p.games};
+    renderAccount(); renderLeaderboard();
+  }).catch(function(){ renderAccount(); });
+}
+function initAccount(){
+  var sb = sbClient();
+  renderAccount();
+  if(!sb) return;
+  $("leaderboardCard").style.display = "";
+  sb.auth.getSession().then(function(r){ if(r.data && r.data.session) setAccount(r.data.session.user); });
+  sb.auth.onAuthStateChange(function(ev, session){ setAccount(session ? session.user : null); });
+  renderLeaderboard();
+}
+function renderLeaderboard(){
+  var sb = sbClient(); if(!sb) return;
+  sb.from("profiles").select("*").order("rating", {ascending: false}).limit(25).then(function(r){
+    var rows = r.data || [];
+    if(!rows.length){ $("leaderboardBody").innerHTML = '<p class="hint">No rated players yet — be the first.</p>'; return; }
+    var html = rows.map(function(p, i){
+      var meRow = account && p.id === account.id;
+      return '<div class="rrow"' + (meRow ? ' style="font-weight:700"' : '') + '><span>' + (i + 1) + '. ' + esc(p.display_name) + (meRow ? ' (you)' : '') +
+        '</span><span>' + p.rating + ' · ' + p.wins + 'W/' + Math.max(0, p.games - p.wins) + 'L</span></div>';
+    }).join("");
+    if(account && !rows.some(function(p){ return p.id === account.id; })){
+      html += '<div class="rrow" style="font-weight:700"><span>— ' + esc(account.name) + ' (you)</span><span>' + account.rating + '</span></div>';
+    }
+    $("leaderboardBody").innerHTML = html;
+  }).catch(function(){ $("leaderboardBody").textContent = "Leaderboard unavailable right now."; });
+}
+$("lbRefreshBtn").addEventListener("click", renderLeaderboard);
+
+/* ================= MATCHMAKING ================= */
+var lobbyRT = null, queueing = false, pairingBusy = false, onLobbyMatch = null;
+function lobbyChanged(waiting){
+  if(!queueing) return;
+  var others = waiting.filter(function(p){ return p.pid !== me.id; }).length;
+  $("queueStatus").textContent = "In queue: " + (others + 1) + " racer" + (others ? "s" : "") + " waiting..." +
+    (account ? " Rated match — Elo on the line." : " Racing unrated — sign in to earn Elo.");
+  var sorted = waiting.slice().sort(function(a, b){ return a.since - b.since; });
+  if(sorted.length >= 2 && sorted[0].pid === me.id && !pairingBusy){
+    pairingBusy = true;
+    var partner = sorted[1];
+    var code = "WIKI-" + Math.floor(1000 + Math.random() * 9000);
+    $("queueStatus").textContent = "Opponent found: " + partner.name + "! Setting up the race...";
+    Promise.resolve(lobbyRT.match(partner.pid, code)).then(function(){
+      stopQueue();
+      quickMatch = {role: "host", started: false};
+      enterRoom(code, true);
+    }).catch(function(){ pairingBusy = false; });
+  }
+}
+onLobbyMatch = function(p){
+  if(!queueing) return;
+  stopQueue();
+  quickMatch = {role: "guest", started: false};
+  enterRoom(p.room, false);
+};
+function makeLobbySupabase(){
+  var client = sbClient(); if(!client) return null;
+  var ch = client.channel("wr-lobby", {config: {broadcast: {self: false}, presence: {key: me.id}}});
+  ch.on("presence", {event: "sync"}, function(){
+    var st = ch.presenceState(), list = [];
+    Object.keys(st).forEach(function(k){ (st[k] || []).forEach(function(p){ list.push(p); }); });
+    lobbyChanged(list.filter(function(p){ return p.state === "waiting"; }));
+  });
+  ch.on("broadcast", {event: "match"}, function(m){
+    var p = m.payload || {};
+    if(p.to === me.id && onLobbyMatch) onLobbyMatch(p);
+  });
+  return {
+    start: function(){
+      ch.subscribe(function(status){
+        if(status === "SUBSCRIBED") ch.track({pid: me.id, name: displayName() || "Racer", acct: account ? account.id : null, rating: account ? account.rating : null, since: Date.now(), state: "waiting"});
+      });
+    },
+    stop: function(){ try{ client.removeChannel(ch); }catch(e){} },
+    match: function(toPid, room){ return ch.send({type: "broadcast", event: "match", payload: {to: toPid, room: room, from: me.id, hostName: displayName()}}); }
+  };
+}
+function makeLobbyLocal(){
+  var bc = new BroadcastChannel("wr-lobby");
+  var peers = {};
+  function waitingList(){
+    var list = Object.keys(peers).map(function(k){ return peers[k]; });
+    list.push({pid: me.id, name: displayName() || "Racer", since: mySince, state: "waiting"});
+    return list;
+  }
+  var mySince = Date.now();
+  bc.onmessage = function(ev){
+    var m = ev.data || {};
+    if(m.from === me.id) return;
+    if(m.kind === "qjoin"){
+      peers[m.from] = {pid: m.from, name: m.name, since: m.since, state: "waiting"};
+      bc.postMessage({kind: "qpresent", from: me.id, name: displayName() || "Racer", since: mySince});
+      lobbyChanged(waitingList());
+    } else if(m.kind === "qpresent"){
+      peers[m.from] = {pid: m.from, name: m.name, since: m.since, state: "waiting"};
+      lobbyChanged(waitingList());
+    } else if(m.kind === "qleave"){
+      delete peers[m.from]; lobbyChanged(waitingList());
+    } else if(m.kind === "qmatch" && m.to === me.id && onLobbyMatch){
+      onLobbyMatch({room: m.room, from: m.from});
+    }
+  };
+  return {
+    start: function(){ bc.postMessage({kind: "qjoin", from: me.id, name: displayName() || "Racer", since: mySince}); lobbyChanged(waitingList()); },
+    stop: function(){ try{ bc.postMessage({kind: "qleave", from: me.id}); bc.close(); }catch(e){} },
+    match: function(toPid, room){ bc.postMessage({kind: "qmatch", to: toPid, room: room, from: me.id}); return Promise.resolve(); }
+  };
+}
+function startQueue(){
+  var name = displayName();
+  if(!name){ $("lobbyErr").textContent = "Enter your name first (or sign in)."; return; }
+  $("lobbyErr").textContent = "";
+  me.name = name;
+  queueing = true; pairingBusy = false;
+  $("quickBtn").style.display = "none";
+  $("cancelQueueBtn").style.display = "";
+  $("queueStatus").style.display = "";
+  $("queueStatus").textContent = "Looking for an opponent...";
+  lobbyRT = makeLobbySupabase() || makeLobbyLocal();
+  lobbyRT.start();
+}
+function stopQueue(){
+  if(lobbyRT){ lobbyRT.stop(); lobbyRT = null; }
+  queueing = false; pairingBusy = false;
+  $("quickBtn").style.display = "";
+  $("cancelQueueBtn").style.display = "none";
+  $("queueStatus").style.display = "none";
+}
+$("quickBtn").addEventListener("click", startQueue);
+$("cancelQueueBtn").addEventListener("click", stopQueue);
+function leaveRoomToLobby(){
+  if(rt){ rt.leave(); rt = null; }
+  roomCode = ""; quickMatch = null; race.active = false;
+  $("setup").style.display = "none";
+  $("raceView").style.display = "none";
+  $("results").style.display = "none";
+  $("roomBadge").style.display = "none";
+  $("meBadge").style.display = "none";
+  $("lobby").style.display = "";
+}
+function randomPairTitles(){
+  return Promise.all([
+    wikiApi({action: "query", list: "random", rnnamespace: 0, rnlimit: 1}),
+    wikiApi({action: "query", list: "random", rnnamespace: 0, rnlimit: 1})
+  ]).then(function(ds){
+    return Promise.all([resolveTitle(ds[0].query.random[0].title), resolveTitle(ds[1].query.random[0].title)]);
+  }).then(function(pair){
+    if(pair[0] === pair[1]) return randomPairTitles();
+    return pair;
+  });
+}
+function maybeAutoStartQuick(){
+  if(!quickMatch || quickMatch.role !== "host" || quickMatch.started || race.active) return;
+  if(Object.keys(players).length < 2){ $("setupStatus").textContent = "Matched! Waiting for your opponent to arrive..."; return; }
+  quickMatch.started = true;
+  $("setupStatus").textContent = "Opponent found! Picking a random route...";
+  randomPairTitles().then(function(pair){
+    if(rt) rt.send("config", {start: pair[0], target: pair[1]});
+    var startAt = Date.now() + 4500;
+    if(rt) rt.send("start", {start: pair[0], target: pair[1], startAt: startAt});
+    beginRace(pair[0], pair[1], startAt);
+  }).catch(function(){
+    quickMatch.started = false;
+    $("setupStatus").textContent = "Route lookup failed — press Start race when you're ready.";
+  });
+}
+
+/* ================= ELO RECORDING ================= */
+function maybeRecordElo(){
+  var sb = sbClient();
+  $("eloLine").style.display = "none";
+  if(!sb || !quickMatch || !account) return;
+  var ps = Object.values(players);
+  if(ps.length !== 2) return;
+  if(!ps.every(function(p){ return !!p.acct; })) return;
+  var winner = null;
+  ps.forEach(function(p){ if(p.status === "finished" && (!winner || p.finishMs < winner.finishMs)) winner = p; });
+  if(!winner) return;
+  var loser = ps.find(function(p){ return p.id !== winner.id; });
+  var key = roomCode + ":" + race.startAt;
+  if(eloRecordedFor === key) return;
+  eloRecordedFor = key;
+  sb.rpc("record_match", {
+    p_match_key: key, p_winner: winner.acct, p_loser: loser.acct,
+    p_winner_ms: winner.finishMs, p_loser_ms: (loser.status === "finished" ? loser.finishMs : null),
+    p_start_title: race.start, p_target_title: race.target
+  }).then(function(r){
+    if(r.error || !r.data) return;
+    var d = r.data;
+    var mine = (account.id === d.winner) ? {rating: d.winner_rating, delta: d.winner_delta}
+             : (account.id === d.loser) ? {rating: d.loser_rating, delta: d.loser_delta} : null;
+    if(mine){
+      account.rating = mine.rating;
+      $("eloLine").textContent = "Elo: you are now " + mine.rating + " (" + (mine.delta >= 0 ? "+" : "") + mine.delta + " from this race).";
+      $("eloLine").style.display = "";
+      sb.from("profiles").select("*").eq("id", account.id).maybeSingle().then(function(rr){ if(rr.data){ account.wins = rr.data.wins; account.games = rr.data.games; renderAccount(); } });
+    }
+    renderLeaderboard();
+  }).catch(function(){});
+}
+
 /* ================= WIRING ================= */
 $("createBtn").addEventListener("click", function(){
+  stopQueue();
   var code = "WIKI-" + Math.floor(1000 + Math.random() * 9000);
   enterRoom(code, true);
 });
 $("joinBtn").addEventListener("click", function(){
   var code = $("joinInput").value.trim().toUpperCase();
   if(!/^WIKI-\d{4}$/.test(code)){ $("lobbyErr").textContent = "Room codes look like WIKI-4821."; return; }
+  stopQueue();
   enterRoom(code, false);
 });
 ["startInput", "targetInput"].forEach(function(id){
@@ -561,10 +840,15 @@ $("againBtn").addEventListener("click", function(){
   if(rt) rt.send("lobby", {});
   backToSetup();
 });
+$("newOpponentBtn").addEventListener("click", function(){
+  leaveRoomToLobby();
+  startQueue();
+});
 $("themeBtn").addEventListener("click", function(){
   var h = document.documentElement;
   h.dataset.theme = h.dataset.theme === "light" ? "dark" : "light";
 });
+initAccount();
 setInterval(function(){
   if(race.active){
     $("raceClock").textContent = fmtTime(Date.now() - race.startAt);
